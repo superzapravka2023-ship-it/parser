@@ -1,4 +1,5 @@
 import io
+import httpx
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,7 +38,7 @@ class Tests(unittest.TestCase):
  def test_query_city_and_niche(self):
   label,q=make_query("кухни")
   self.assertIn("BY-HM",q)
-  self.assertIn("kitchen|furniture",q)
+  self.assertIn('["shop"="kitchen"]',q)
   self.assertIn('out tags 1500',q)
  def test_injection(self):
   _,q=make_query('";out;[]')
@@ -70,6 +71,34 @@ class Tests(unittest.TestCase):
   self.assertEqual(len(self.fake.calls),1)
   with self.assertRaises(ValueError):
    self.db.search("юристы","https://overpass.example",self.fake)
+ def test_http_status_and_retry_after(self):
+  class Server:
+   def post(self,url,**kw):
+    return httpx.Response(429,headers={"Retry-After":"500"},request=httpx.Request("POST",url))
+  with self.assertRaisesRegex(ValueError,"HTTP 429"):
+   self.db.search("кухни","https://overpass.example",Server())
+  self.assertIn("500 сек",self.db.diagnostics())
+  with self.assertRaisesRegex(ValueError,"паузе"):
+   self.db.search("юристы","https://overpass.example",self.fake)
+  self.assertEqual(self.fake.calls,[])
+ def test_overload_status(self):
+  class Server:
+   def post(self,url,**kw):
+    return httpx.Response(504,request=httpx.Request("POST",url))
+  with self.assertRaisesRegex(ValueError,"HTTP 504"):
+   self.db.search("кухни","https://overpass.example",Server())
+  self.assertIn("HTTP 504",self.db.diagnostics())
+ def test_timeout_and_redaction(self):
+  class Server:
+   def post(self,url,**kw):
+    raise httpx.ReadTimeout("sensitive test string")
+  with self.assertRaisesRegex(ValueError,"время ожидания"):
+   self.db.search("кухни","https://overpass.example",Server())
+  self.assertNotIn("sensitive test string",self.db.diagnostics())
+ def test_diagnostics_owner_only(self):
+  bot=Bot(self.db,TOKEN,123,"https://overpass.example",self.fake)
+  bot.handle({"message":{"chat":{"id":123,"type":"private"},"from":{"id":123},"text":"/diagnostics"}})
+  self.assertIn("v1.1",self.fake.calls[-1][1]["json"]["text"])
  def test_partial_source(self):
   with self.assertRaises(RuntimeError):parse_osm({"remark":"timeout","elements":[]},"x")
  def test_contacts_require_evidence(self):

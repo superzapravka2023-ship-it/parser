@@ -18,9 +18,12 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 LOG = logging.getLogger("b2b")
+DEFAULT_OVERPASS = "https://overpass.private.coffee/api/interpreter"
+VERSION = "1.1"
 ATTR = "© OpenStreetMap contributors (ODbL), https://www.openstreetmap.org/copyright"
 CATEGORIES = {
-    "кухни": ('Кухни и мебель', [("shop", "kitchen|furniture"), ("craft", "carpenter|cabinet_maker")], "кухн|мебел|кухн|мэбл|kitchen|furniture"),
+    "кухни": ('Кухни и мебель', [("shop", "kitchen")], "кухн|мебел|кухн|мэбл|kitchen|furniture"),
+    "мебель": ('Мебель', [("shop", "furniture")], "мебел|furniture"),
     "бухгалтерия": ('Бухгалтерия', [("office", "accountant|tax_advisor")], "бухгалтер|accounting|accountant|аудит"),
     "недвижимость": ('Недвижимость', [("office", "estate_agent|property_management")], "недвижим|realt|real estate"),
     "юристы": ('Юридические компании', [("office", "lawyer|notary")], "юрист|адвокат|legal|lawyer"),
@@ -35,6 +38,7 @@ HELP = """🔎 /search кухни — поиск в пределах Минск�
 🏢 /list — последние компании
 📥 /export — вся база Excel
 📊 /stats — статистика
+🛠 /diagnostics — статус последнего запроса
 📝 /contact ID | канал | контакт | основание — запись контакта, который предоставлен для предложения или явно принимает его
 📄 /draft ID — черновик для подтверждённого канала
 ⛔ /block ID — больше не использовать этот контакт
@@ -75,11 +79,15 @@ def make_query(niche):
         raise ValueError("Укажите нишу длиной до 70 символов")
     label, tags, pattern = CATEGORIES.get(niche, (niche, [], quote_regex(niche)))
     # Minsk city (ISO code BY-HM), not surrounding Minsk Region.
-    lines = ['[out:json][timeout:35];', 'rel(59195); map_to_area->.city; /* BY-HM */', "("]
-    for key, pattern_value in tags:
-        lines.append(f'nwr(area.city)["{key}"~"^({pattern_value})$"]["name"];')
-    for key in ("name", "name:ru", "name:be", "description"):
-        lines.append(f'nwr(area.city)[~"^(office|shop|craft|amenity|healthcare|industrial)$"~".+"]["{key}"~"{pattern}",i]["name"];')
+    lines = ['[out:json][timeout:20];', 'area(3600059195)->.city; /* BY-HM */', "("]
+    if tags:
+        # Lightweight OSM POI category search. Avoid broad regex scans across every
+        # feature in Minsk, which overload shared public servers.
+        for key, pattern_value in tags:
+            selector = f'="{pattern_value}"' if "|" not in pattern_value else f'~"^({pattern_value})$"'
+            lines.append(f'node(area.city)["{key}"{selector}]["name"];')
+    else:
+        lines.append(f'node(area.city)["name"~"{pattern}",i][~"^(office|shop|craft|amenity|healthcare|industrial)$"~".+"];')
     lines.extend([");", "out tags 1500;"])
     return label, "\n".join(lines)
 def parse_osm(data, niche_label):
@@ -117,6 +125,9 @@ class Catalog:
           id INTEGER PRIMARY KEY, company_id INTEGER NOT NULL REFERENCES companies(id),
           channel TEXT NOT NULL, contact TEXT NOT NULL, evidence TEXT NOT NULL,
           verified TEXT NOT NULL, blocked INTEGER DEFAULT 0, UNIQUE(company_id,channel)
+        );
+        CREATE TABLE IF NOT EXISTS source_state(
+          id INTEGER PRIMARY KEY CHECK(id=1), checked TEXT NOT NULL, status TEXT NOT NULL, pause_until TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS runs(
           niche TEXT PRIMARY KEY, checked TEXT NOT NULL, records INTEGER NOT NULL
@@ -219,17 +230,68 @@ class Catalog:
         old = self.db.execute("SELECT checked,records FROM runs WHERE niche=?", (key,)).fetchone()
         if old and (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(old["checked"])).total_seconds() < 3600:
             return old["records"], 0, True
-        latest = self.db.execute("SELECT checked FROM runs ORDER BY checked DESC LIMIT 1").fetchone()
-        if latest and (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(latest[0])).total_seconds() < 30:
-            raise ValueError("Следующий новый поиск доступен через 30 секунд")
+        state = self.db.execute("SELECT * FROM source_state WHERE id=1").fetchone()
+        if state and dt.datetime.now(dt.timezone.utc) < dt.datetime.fromisoformat(state["pause_until"]):
+            raise ValueError("Новый поиск пока на паузе. /diagnostics покажет причину.")
+        self.source_state("Запрос начат", 60)
         s = session or httpx
-        response = s.post(endpoint, data={"data":query}, timeout=httpx.Timeout(50.0, connect=10.0), headers={"User-Agent":"SuperZapravka-B2B-Research/1.0 (https://superzapravka.by/)"})
-        response.raise_for_status()
-        rows = parse_osm(response.json(), label)
+        try:
+            response = s.post(endpoint, data={"data":query}, timeout=httpx.Timeout(35.0, connect=10.0),
+                              follow_redirects=True, headers={"User-Agent":"SuperZapravka-B2B-Research/1.1 (https://superzapravka.by/)"})
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get("elements"), list):
+                raise RuntimeError("Неверный формат ответа OSM")
+            rows = parse_osm(payload, label)
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            reason = {400:"ошибка запроса", 403:"доступ ограничен", 406:"ограничение ресурса",
+                      429:"лимит запросов", 502:"ошибка шлюза", 503:"источник недоступен", 504:"источник перегружен / тайм-аут"}.get(status,"ошибка HTTP")
+            # Honour Retry-After, never switch providers to dodge a limit.
+            pause = 300 if status in (403,406,429) else 90
+            retry_after = exc.response.headers.get("Retry-After","")
+            if retry_after.isdigit():
+                pause=max(pause,int(retry_after))
+            elif retry_after:
+                from email.utils import parsedate_to_datetime
+                try:
+                    pause=max(pause,int((parsedate_to_datetime(retry_after)-dt.datetime.now(dt.timezone.utc)).total_seconds()))
+                except (TypeError, ValueError):
+                    pass
+            msg = f"OSM HTTP {status}: {reason}. Повтор не ранее чем через {pause} сек."
+            self.source_state(msg,pause)
+            LOG.warning("OSM HTTP %d: %s",status,reason)
+            raise ValueError(msg) from None
+        except httpx.TimeoutException:
+            msg="OSM: превышено время ожидания ответа. Повтор через 90 сек."
+            self.source_state(msg,90)
+            LOG.warning("OSM request timeout")
+            raise ValueError(msg) from None
+        except httpx.RequestError as exc:
+            msg=f"OSM: ошибка соединения ({type(exc).__name__}). Повтор через 90 сек."
+            self.source_state(msg,90)
+            LOG.warning("OSM connection failure: %s",type(exc).__name__)
+            raise ValueError(msg) from None
+        except (ValueError, RuntimeError):
+            msg="OSM: неполный либо некорректный ответ. Повтор через 90 сек."
+            self.source_state(msg,90)
+            LOG.warning("OSM malformed or partial response")
+            raise ValueError(msg) from None
         added = self.upsert(rows)
         with self.db:
             self.db.execute("INSERT INTO runs VALUES(?,?,?) ON CONFLICT(niche) DO UPDATE SET checked=excluded.checked,records=excluded.records",(key,utc(),len(rows)))
+        self.source_state(f"Успех: {len(rows)} объектов, {added} новых",30)
+        LOG.info("OSM query succeeded: %d objects, %d new",len(rows),added)
         return len(rows), added, False
+    def source_state(self, status, wait):
+        deadline=(dt.datetime.now(dt.timezone.utc)+dt.timedelta(seconds=wait)).isoformat(timespec="seconds")
+        with self.db:
+            self.db.execute("INSERT INTO source_state VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET checked=excluded.checked,status=excluded.status,pause_until=excluded.pause_until",(utc(),status,deadline))
+    def diagnostics(self):
+        row=self.db.execute("SELECT * FROM source_state WHERE id=1").fetchone()
+        if not row:
+            return "Запросов к OSM ещё не было."
+        return f"{row['status']}\nВремя UTC: {row['checked']}\nПауза до UTC: {row['pause_until']}"
 
 class Bot:
     def __init__(self, catalog, token, owner, endpoint, session=None):
@@ -264,7 +326,7 @@ class Bot:
         try:
             if text in ("/start","/help","ℹ️ Помощь"):
                 self.waiting=False
-                return self.reply("🏢 SuperZapravka B2B • Минск\n\n"+HELP)
+                return self.reply(f"🏢 SuperZapravka B2B • Минск • v{VERSION}\n\n"+HELP)
             if text == "🔎 Поиск":
                 self.waiting=True
                 return self.reply("Введи нишу, например «кухни».\nГотовые категории: "+", ".join(CATEGORIES))
@@ -274,6 +336,9 @@ class Bot:
                 self.reply(f"🔎 Ищу компании: {niche[:70]}.")
                 total,new,cached=self.db.search(niche,self.endpoint,self.session)
                 return self.reply(f"✅ Получено объектов: {total}\nНовых в базе: {new}\n"+("Использован недавний результат.\n" if cached else "")+"Открой 📥 Excel.\n"+ATTR)
+            if text == "/diagnostics":
+                self.waiting=False
+                return self.reply(f"🛠 v{VERSION}\n"+self.db.diagnostics())
             if text in ("/list","🏢 Компании"):
                 self.waiting=False
                 rows=self.db.companies(10)
@@ -317,7 +382,7 @@ def main():
     parser.add_argument("argument",nargs="?")
     args=parser.parse_args()
     db=Catalog(Path(os.getenv("DATA_DIR","data"))/"catalog.sqlite")
-    url=os.getenv("OVERPASS_URL","https://overpass-api.de/api/interpreter")
+    url=os.getenv("OVERPASS_URL",DEFAULT_OVERPASS)
     if args.command=="bot":
         Bot(db,os.getenv("TELEGRAM_BOT_TOKEN",""),int(os.getenv("TELEGRAM_ADMIN_ID","0")),url).poll()
     elif args.command=="search":
